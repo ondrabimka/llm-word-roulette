@@ -10,20 +10,35 @@
       main { width: 100%; max-width: none; margin: 0; padding: 20px 28px; box-sizing: border-box; }
       .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
       h1 { margin-top: 0; }
+      h3 { margin-bottom: 8px; }
       p.muted { color: #9aa4b2; margin: 6px 0 0; font-size: 14px; line-height: 1.4; }
+      .equation { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #c9d1d9; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 10px; margin-top: 10px; }
       select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 8px; }
-      #rankPlot, #topPlot, #topOverlapPlot { height: 560px; }
+      #rankPlot, #topPlot, #topOverlapPlot, #cdfPlot, #ratioPlot { height: 560px; }
       table { width: 100%; border-collapse: collapse; }
       th, td { border-bottom: 1px solid #30363d; padding: 8px; text-align: left; font-size: 14px; }
+      .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+      .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+      .kpi { background: #0d1117; border: 1px solid #30363d; border-radius: 10px; padding: 10px; }
+      .kpi .label { color: #9aa4b2; font-size: 12px; margin-bottom: 2px; }
+      .kpi .value { font-size: 18px; font-weight: 700; }
+      @media (max-width: 980px) {
+        .grid-2 { grid-template-columns: 1fr; }
+        .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      }
     </style>
   </head>
   <body>
     <main>
       <h1>LLM Word Roulette</h1>
-      <p>Interactive baseline dashboard for random-word distributions.</p>
+      <p>Interactive dashboard for comparing model word distributions against corpus baselines.</p>
       <div class="card">
         <h3>How to read this page</h3>
-        <p class="muted">1) Use the rank plot to compare distribution shape (all curves overlap there). 2) Use Top-20 bars for concrete words. 3) If Ollama runs are present, compare no-RAG vs random-RAG behavior and the overlap chart against P_freq.</p>
+        <p class="muted">1) Rank-log plot shows global shape. 2) CDF plot shows concentration (how quickly mass accumulates). 3) Relative-likelihood plot highlights where model probabilities depart from corpus frequency.</p>
+        <div class="equation">
+          JS(P, Q) = 0.5·KL(P || M) + 0.5·KL(Q || M), M = 0.5·(P + Q)<br />
+          H(P) = −Σ p(w)·log₂ p(w), effective vocab = 2^H
+        </div>
       </div>
       <div class="card">
         <label for="distSelect">Top-20 distribution:</label>
@@ -34,8 +49,16 @@
         </select>
         <p class="muted">Baselines: P_freq = word frequency in Shakespeare, P_type = uniform over vocabulary, P_salience = characteristic Shakespeare words.</p>
       </div>
+      <div class="card">
+        <h3>Selected run summary</h3>
+        <div class="kpi-grid" id="kpiGrid"></div>
+      </div>
       <div class="card"><div id="rankPlot"></div></div>
-      <div class="card"><div id="topPlot"></div></div>
+      <div class="card"><div id="cdfPlot"></div></div>
+      <div class="grid-2">
+        <div class="card"><div id="topPlot"></div></div>
+        <div class="card"><div id="ratioPlot"></div></div>
+      </div>
       <div class="card">
         <h3>Ollama model runs</h3>
         <label for="ollamaSelect">Run:</label>
@@ -70,16 +93,73 @@
         };
       }
 
+      function cumulative(probs) {
+        const out = [];
+        let c = 0;
+        probs.forEach((v) => {
+          const p = Number(v);
+          if (Number.isFinite(p) && p > 0) {
+            c += p;
+            out.push(c);
+          }
+        });
+        return out;
+      }
+
       function renderRankPlot(data, selectedRunId = "") {
         const traces = Object.entries(data.rank_curves).map(([name, probs]) => makeRankTrace(name, probs));
-        const run = (data.ollama_runs || []).find(r => r.run_id === selectedRunId);
-        if (run && run.rank_curve && run.rank_curve.length > 0) {
-          traces.push(makeRankTrace(`${run.model} (${run.run_id})`, run.rank_curve, "#ff7b72", 3));
-        }
+        const runs = data.ollama_runs || [];
+        runs.forEach((run, idx) => {
+          if (!run.rank_curve || run.rank_curve.length === 0) return;
+          const isSelected = run.run_id === selectedRunId;
+          const hue = (idx * 57) % 360;
+          traces.push({
+            ...makeRankTrace(
+              `${run.model} (${run.rag_mode || "none"})`,
+              run.rank_curve,
+              `hsl(${hue}, 85%, ${isSelected ? "65%" : "55%"})`,
+              isSelected ? 3.5 : 1.8
+            ),
+            opacity: isSelected ? 1.0 : 0.55,
+          });
+        });
         Plotly.newPlot("rankPlot", traces, {
           title: `Rank-probability curves (${data.name})`,
           xaxis: { title: "Rank", type: "log" },
           yaxis: { title: "Probability", type: "log" },
+          paper_bgcolor: "#161b22",
+          plot_bgcolor: "#161b22",
+          font: { color: "#e6edf3" },
+        }, { responsive: true });
+      }
+
+      function renderCdfPlot(data) {
+        const traces = Object.entries(data.rank_curves).map(([name, probs]) => {
+          const cdf = cumulative(probs);
+          return {
+            x: cdf.map((_, i) => i + 1),
+            y: cdf,
+            mode: "lines",
+            name: `${name} CDF`,
+            line: { width: 2 },
+          };
+        });
+        (data.ollama_runs || []).forEach((run, idx) => {
+          if (!run.rank_curve) return;
+          const cdf = cumulative(run.rank_curve);
+          traces.push({
+            x: cdf.map((_, i) => i + 1),
+            y: cdf,
+            mode: "lines",
+            name: `${run.model} (${run.rag_mode || "none"})`,
+            line: { width: 1.8, color: `hsl(${(idx * 57) % 360}, 80%, 58%)` },
+            opacity: 0.6,
+          });
+        });
+        Plotly.newPlot("cdfPlot", traces, {
+          title: "Cumulative probability mass by rank",
+          xaxis: { title: "Rank" },
+          yaxis: { title: "CDF", range: [0, 1] },
           paper_bgcolor: "#161b22",
           plot_bgcolor: "#161b22",
           font: { color: "#e6edf3" },
@@ -105,6 +185,34 @@
         }, { responsive: true });
       }
 
+      function renderRatioPlot(data, run) {
+        if (!run) {
+          Plotly.purge("ratioPlot");
+          return;
+        }
+        const ref = new Map((data.top20.P_freq || []).map(r => [r.word, r.p_model]));
+        const model = new Map((run.top20 || []).map(r => [r.word, r.p_model]));
+        const words = [...new Set([...ref.keys(), ...model.keys()])].slice(0, 20);
+        const ratios = words.map((w) => {
+          const m = model.get(w) || 1e-12;
+          const f = ref.get(w) || 1e-12;
+          return Math.log10(m / f);
+        });
+        Plotly.newPlot("ratioPlot", [{
+          type: "bar",
+          x: words,
+          y: ratios,
+          marker: { color: ratios.map(v => (v >= 0 ? "#3fb950" : "#ff7b72")) },
+        }], {
+          title: "Relative likelihood vs P_freq (log10 p_model / p_freq)",
+          xaxis: { title: "Word" },
+          yaxis: { title: "Log ratio" },
+          paper_bgcolor: "#161b22",
+          plot_bgcolor: "#161b22",
+          font: { color: "#e6edf3" },
+        }, { responsive: true });
+      }
+
       function renderMetrics(data) {
         const table = document.getElementById("metricsTable");
         const cols = ["model", "js_freq", "js_type", "js_salience", "entropy_bits", "top1_word"];
@@ -118,12 +226,27 @@
         const plotDiv = document.getElementById("ollamaTopPlot");
         if (!run) {
           summary.innerHTML = "No Ollama run selected. Baseline-only view is active.";
+          document.getElementById("kpiGrid").innerHTML = "<div class=\"kpi\"><div class=\"label\">Mode</div><div class=\"value\">Baselines only</div></div>";
           Plotly.purge(plotDiv);
           Plotly.purge("topOverlapPlot");
+          Plotly.purge("ratioPlot");
           renderRankPlot(data, "");
           return;
         }
         summary.innerHTML = `model=<b>${run.model}</b>, rag_mode=<b>${run.rag_mode || "none"}</b>, n_samples=<b>${run.n_samples}</b>, js_freq=<b>${Number(run.js_freq).toFixed(4)}</b>, oov_rate=<b>${run.oov_rate_sampled ?? "n/a"}</b>`;
+        const kpis = [
+          ["Model", run.model],
+          ["RAG mode", run.rag_mode || "none"],
+          ["JS vs P_freq", Number(run.js_freq).toFixed(4)],
+          ["OOV rate", run.oov_rate_sampled == null ? "n/a" : Number(run.oov_rate_sampled).toFixed(4)],
+          ["Samples", run.n_samples],
+          ["Parsed", run.n_parsed],
+          ["JS vs P_type", Number(run.js_type).toFixed(4)],
+          ["JS vs P_salience", Number(run.js_salience).toFixed(4)],
+        ];
+        document.getElementById("kpiGrid").innerHTML = kpis
+          .map(([label, value]) => `<div class="kpi"><div class="label">${label}</div><div class="value">${value}</div></div>`)
+          .join("");
         const words = (run.top20 || []).map(r => r.word).reverse();
         const probs = (run.top20 || []).map(r => r.p_model).reverse();
         Plotly.newPlot("ollamaTopPlot", [{
@@ -166,6 +289,7 @@
           plot_bgcolor: "#161b22",
           font: { color: "#e6edf3" },
         }, { responsive: true });
+        renderRatioPlot(data, run);
         renderRankPlot(data, run.run_id);
       }
 
@@ -173,6 +297,7 @@
         .then(r => r.json())
         .then(data => {
           renderRankPlot(data, "");
+          renderCdfPlot(data);
 
           const select = document.getElementById("distSelect");
           renderTop(data, select.value);
